@@ -197,7 +197,21 @@ class FinanceRepo:
         )
         trf_in = (await self.session.execute(trf_in_stmt)).scalar() or 0
 
-        return float(initial) + float(inc) - float(exp) - float(trf_out) + float(trf_in)
+        adjustment_stmt = select(func.sum(TrsTransaction.amount)).where(
+            TrsTransaction.wallet_id == wallet_id,
+            TrsTransaction.owner_telegram_user_id == user_id,
+            TrsTransaction.type == 'adjustment'
+        )
+        adjustment = (await self.session.execute(adjustment_stmt)).scalar() or 0
+
+        return (
+            float(initial)
+            + float(inc)
+            - float(exp)
+            - float(trf_out)
+            + float(trf_in)
+            + float(adjustment)
+        )
 
     async def create_debt(
         self,

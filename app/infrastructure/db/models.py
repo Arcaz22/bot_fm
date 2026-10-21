@@ -133,7 +133,7 @@ class MstCounterparty(Base):
 class TrsTransaction(Base):
     __tablename__ = "trs_transaction"
     __table_args__ = (
-        CheckConstraint("type IN ('income','expense','transfer')", name="ck_trx_type"),
+        CheckConstraint("type IN ('income','expense','transfer','adjustment')", name="ck_trx_type"),
         Index("idx_trx_owner_date", "owner_telegram_user_id", "trx_date"),
     )
 
@@ -146,7 +146,9 @@ class TrsTransaction(Base):
     target_wallet_id: Mapped[Optional[int]] = mapped_column(ForeignKey("mst_wallet.id"), nullable=True)
 
     trx_date: Mapped[date] = mapped_column(Date, default=func.current_date())
-    type: Mapped[str] = mapped_column(String(10)) # income, expense, transfer
+    # amount selalu positif untuk income/expense/transfer. Khusus adjustment,
+    # amount adalah delta bertanda: positif menambah dan negatif mengurangi saldo.
+    type: Mapped[str] = mapped_column(String(10)) # income, expense, transfer, adjustment
     amount: Mapped[Numeric] = mapped_column(Numeric(18, 2), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(String(255))
 

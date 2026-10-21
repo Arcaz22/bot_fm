@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Optional, Literal
 
-TransactionType = Literal["income", "expense", "transfer"]
+TransactionType = Literal["income", "expense", "transfer", "adjustment"]
 
 @dataclass
 class Wallet:

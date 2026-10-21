@@ -5,12 +5,14 @@ import json
 import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, case, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -62,6 +64,26 @@ class DashboardUser(BaseModel):
     id: int
     first_name: str
     username: Optional[str] = None
+
+
+class WalletReconcileItem(BaseModel):
+    wallet_id: Optional[int] = Field(default=None, ge=1)
+    wallet_name: Optional[str] = Field(default=None, min_length=1, max_length=50)
+    actual_balance: Decimal = Field(ge=0, max_digits=18, decimal_places=2)
+    reason: Optional[str] = Field(default=None, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_wallet_reference(self):
+        clean_name = " ".join((self.wallet_name or "").split())
+        if (self.wallet_id is None) == (not clean_name):
+            raise ValueError("isi salah satu dari wallet_id atau wallet_name")
+        self.wallet_name = clean_name or None
+        return self
+
+
+class WalletReconcileRequest(BaseModel):
+    items: list[WalletReconcileItem] = Field(min_length=1, max_length=50)
+    trx_date: date = Field(default_factory=date.today)
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -160,6 +182,61 @@ def _date_filter(start_date: Optional[date], end_date: Optional[date]):
     return filters
 
 
+async def _get_wallet_balance_amount(
+    session: AsyncSession,
+    user_id: int,
+    wallet: MstWallet,
+) -> Decimal:
+    """Hitung saldo satu wallet, termasuk adjustment bertanda."""
+    movement = case(
+        (
+            and_(
+                TrsTransaction.wallet_id == wallet.id,
+                TrsTransaction.type == "income",
+            ),
+            TrsTransaction.amount,
+        ),
+        (
+            and_(
+                TrsTransaction.wallet_id == wallet.id,
+                TrsTransaction.type == "expense",
+            ),
+            -TrsTransaction.amount,
+        ),
+        (
+            and_(
+                TrsTransaction.wallet_id == wallet.id,
+                TrsTransaction.type == "transfer",
+            ),
+            -TrsTransaction.amount,
+        ),
+        (
+            and_(
+                TrsTransaction.target_wallet_id == wallet.id,
+                TrsTransaction.type == "transfer",
+            ),
+            TrsTransaction.amount,
+        ),
+        (
+            and_(
+                TrsTransaction.wallet_id == wallet.id,
+                TrsTransaction.type == "adjustment",
+            ),
+            TrsTransaction.amount,
+        ),
+        else_=0,
+    )
+    stmt = select(func.coalesce(func.sum(movement), 0)).where(
+        TrsTransaction.owner_telegram_user_id == user_id,
+        (
+            (TrsTransaction.wallet_id == wallet.id)
+            | (TrsTransaction.target_wallet_id == wallet.id)
+        ),
+    )
+    movement_total = (await session.execute(stmt)).scalar_one()
+    return Decimal(wallet.initial_balance or 0) + Decimal(movement_total or 0)
+
+
 @router.post("/auth/otp/request", response_model=DashboardOtpResponse)
 async def request_dashboard_otp(
     payload: DashboardOtpRequest,
@@ -230,6 +307,122 @@ async def verify_dashboard_otp(
 @router.get("/me", response_model=DashboardUser)
 async def get_me(current_user: SysTelegramUser = Depends(get_current_dashboard_user)):
     return DashboardUser(id=current_user.id, first_name=current_user.first_name, username=current_user.username)
+
+
+@router.post("/wallets/reconcile")
+async def reconcile_wallet_balances(
+    payload: WalletReconcileRequest,
+    current_user: SysTelegramUser = Depends(get_current_dashboard_user),
+    session: AsyncSession = Depends(get_db),
+):
+    """
+    Atur saldo aktual beberapa wallet sekaligus.
+
+    Wallet dapat dipilih dengan wallet_id atau ditulis dengan wallet_name. Nama
+    yang belum ada akan dibuat otomatis. Selisih saldo dicatat sebagai transaksi
+    adjustment dan tidak dianggap sebagai pemasukan/pengeluaran.
+    """
+    results: list[dict[str, Any]] = []
+    processed_wallet_ids: set[int] = set()
+
+    try:
+        for item in payload.items:
+            wallet_name = item.wallet_name or ""
+
+            is_new = False
+            if item.wallet_id is not None:
+                wallet_stmt = (
+                    select(MstWallet)
+                    .where(
+                        MstWallet.id == item.wallet_id,
+                        MstWallet.owner_telegram_user_id == current_user.id,
+                        MstWallet.is_active == True,
+                    )
+                    .with_for_update()
+                )
+                wallet = (await session.execute(wallet_stmt)).scalar_one_or_none()
+                if not wallet:
+                    raise HTTPException(status_code=404, detail=f"Wallet {item.wallet_id} tidak ditemukan")
+            else:
+                wallet_stmt = (
+                    select(MstWallet)
+                    .where(
+                        MstWallet.owner_telegram_user_id == current_user.id,
+                        func.lower(MstWallet.name) == wallet_name.lower(),
+                    )
+                    .with_for_update()
+                )
+                wallet = (await session.execute(wallet_stmt)).scalar_one_or_none()
+                if wallet:
+                    wallet.is_active = True
+                else:
+                    wallet = MstWallet(
+                        owner_telegram_user_id=current_user.id,
+                        name=wallet_name,
+                        type="general",
+                        initial_balance=0,
+                    )
+                    session.add(wallet)
+                    await session.flush()
+                    is_new = True
+
+            if wallet.id in processed_wallet_ids:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Wallet {wallet.name} dimasukkan lebih dari satu kali",
+                )
+            processed_wallet_ids.add(wallet.id)
+
+            previous_balance = await _get_wallet_balance_amount(session, current_user.id, wallet)
+            adjustment = item.actual_balance - previous_balance
+            transaction = None
+
+            if adjustment != 0:
+                description = (
+                    f"Saldo awal wallet {wallet.name}"
+                    if is_new
+                    else f"Penyesuaian saldo wallet {wallet.name}"
+                )
+                if item.reason:
+                    description = f"{description}: {item.reason.strip()}"
+
+                transaction = TrsTransaction(
+                    owner_telegram_user_id=current_user.id,
+                    wallet_id=wallet.id,
+                    category_id=None,
+                    target_wallet_id=None,
+                    trx_date=payload.trx_date,
+                    type="adjustment",
+                    amount=adjustment,
+                    description=description[:255],
+                )
+                session.add(transaction)
+                await session.flush()
+
+            results.append(
+                {
+                    "wallet_id": wallet.id,
+                    "wallet": wallet.name,
+                    "created": is_new,
+                    "previous_balance": float(previous_balance),
+                    "balance": float(item.actual_balance),
+                    "adjustment": float(adjustment),
+                    "transaction_id": transaction.id if transaction else None,
+                }
+            )
+
+        await session.commit()
+    except HTTPException:
+        await session.rollback()
+        raise
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Nama wallet sudah digunakan. Muat ulang data lalu coba lagi.",
+        )
+
+    return {"items": results}
 
 
 @router.get("/summary")
@@ -399,6 +592,7 @@ async def get_cashflow_chart(
         .outerjoin(MstCategory, TrsTransaction.category_id == MstCategory.id)
         .where(
             TrsTransaction.owner_telegram_user_id == current_user.id,
+            TrsTransaction.type.in_(("income", "expense", "transfer")),
             *_date_filter(start_date, end_date),
         )
         .group_by(bucket)
@@ -536,7 +730,7 @@ async def get_recent_transactions(
                 "amount": float(trx.amount),
                 "description": trx.description,
                 "wallet": wallet_name,
-                "category": category_name,
+                "category": "Penyesuaian Saldo" if trx.type == "adjustment" else category_name,
                 "target_wallet": target_wallet_name,
             }
             for trx, wallet_name, category_name, target_wallet_name in rows
@@ -588,6 +782,7 @@ async def _get_wallet_balances(session: AsyncSession, user_id: int) -> list[dict
             MstWallet.initial_balance,
             func.coalesce(func.sum(case((TrsTransaction.type == "income", TrsTransaction.amount), else_=0)), 0).label("income"),
             func.coalesce(func.sum(case((TrsTransaction.type == "expense", TrsTransaction.amount), else_=0)), 0).label("expense"),
+            func.coalesce(func.sum(case((TrsTransaction.type == "adjustment", TrsTransaction.amount), else_=0)), 0).label("adjustment"),
             func.coalesce(
                 func.sum(
                     case(
@@ -645,11 +840,13 @@ async def _get_wallet_balances(session: AsyncSession, user_id: int) -> list[dict
             "initial_balance": float(row.initial_balance),
             "income": float(row.income),
             "expense": float(row.expense),
+            "adjustment": float(row.adjustment),
             "transfer_in": float(row.transfer_in),
             "transfer_out": float(row.transfer_out),
             "balance": float(row.initial_balance)
             + float(row.income)
             - float(row.expense)
+            + float(row.adjustment)
             + float(row.transfer_in)
             - float(row.transfer_out),
         }

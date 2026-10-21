@@ -602,6 +602,7 @@ class TransactionService:
         for t in trxs:
             if t.type == 'expense': icon = "🔴"
             elif t.type == 'income': icon = "🟢"
+            elif t.type == 'adjustment': icon = "🛠️"
             else: icon = "🔄"
 
             date_str = t.trx_date.strftime("%d/%m")
