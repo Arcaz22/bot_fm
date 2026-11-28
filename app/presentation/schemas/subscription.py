@@ -93,16 +93,6 @@ class SubscriptionCreateRequest(BaseModel):
     category_id: Optional[int] = None
 
 
-class SubscriptionFormOption(BaseModel):
-    id: int
-    name: str
-
-
-class SubscriptionFormOptionsResponse(BaseModel):
-    wallets: list[SubscriptionFormOption]
-    categories: list[SubscriptionFormOption]
-
-
 class SubscriptionUpdateRequest(BaseModel):
     merchant_name: Optional[str] = Field(default=None, min_length=1, max_length=150)
     plan_name: Optional[str] = Field(default=None, max_length=150)

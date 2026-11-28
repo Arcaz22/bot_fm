@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Security
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Security, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, case, func, select
@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.settings import settings
-from app.core.di import get_telegram_client
+from app.core.di import get_process_receipt_usecase, get_telegram_client
 from app.infrastructure.db.base import get_db
 from app.infrastructure.db.models import (
     MstCategory,
@@ -28,6 +28,17 @@ from app.infrastructure.db.models import (
     TrsTransaction,
 )
 from app.infrastructure.telegram.client import TelegramClient
+from app.application.usecases.receipt import ProcessReceiptImage
+from app.presentation.schemas.receipt import ExtractReceiptResponse
+from app.presentation.schemas.finance_input import (
+    FinanceCategoryOption,
+    FinanceInputOptionsResponse,
+    FinanceTransactionCreateRequest,
+    FinanceTransactionResponse,
+    FinanceWalletCreateRequest,
+    FinanceWalletOption,
+    FinanceWalletResponse,
+)
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -307,6 +318,131 @@ async def verify_dashboard_otp(
 @router.get("/me", response_model=DashboardUser)
 async def get_me(current_user: SysTelegramUser = Depends(get_current_dashboard_user)):
     return DashboardUser(id=current_user.id, first_name=current_user.first_name, username=current_user.username)
+
+
+@router.get("/input-options", response_model=FinanceInputOptionsResponse)
+async def get_finance_input_options(
+    current_user: SysTelegramUser = Depends(get_current_dashboard_user),
+    session: AsyncSession = Depends(get_db),
+):
+    wallets = await _get_wallet_balances(session, current_user.id)
+    category_stmt = (
+        select(MstCategory)
+        .where(
+            MstCategory.owner_telegram_user_id == current_user.id,
+            MstCategory.is_active.is_(True),
+            MstCategory.type.in_(("income", "expense")),
+        )
+        .order_by(MstCategory.type, MstCategory.name)
+    )
+    categories = (await session.execute(category_stmt)).scalars().all()
+    return FinanceInputOptionsResponse(
+        wallets=[
+            FinanceWalletOption(id=item["wallet_id"], name=item["wallet"], balance=item["balance"])
+            for item in wallets
+        ],
+        categories=[
+            FinanceCategoryOption(id=item.id, name=item.name, type=item.type)
+            for item in categories
+        ],
+    )
+
+
+@router.post("/transactions", response_model=FinanceTransactionResponse, status_code=201)
+async def create_finance_transaction(
+    payload: FinanceTransactionCreateRequest,
+    current_user: SysTelegramUser = Depends(get_current_dashboard_user),
+    session: AsyncSession = Depends(get_db),
+):
+    wallet_stmt = select(MstWallet).where(
+        MstWallet.id == payload.wallet_id,
+        MstWallet.owner_telegram_user_id == current_user.id,
+        MstWallet.is_active.is_(True),
+    )
+    wallet = (await session.execute(wallet_stmt)).scalar_one_or_none()
+    if not wallet:
+        raise HTTPException(status_code=404, detail="Wallet tidak ditemukan")
+
+    if payload.category_id is not None:
+        category_stmt = select(MstCategory).where(
+            MstCategory.id == payload.category_id,
+            MstCategory.owner_telegram_user_id == current_user.id,
+            MstCategory.is_active.is_(True),
+            MstCategory.type == payload.type,
+        )
+        category = (await session.execute(category_stmt)).scalar_one_or_none()
+        if not category:
+            raise HTTPException(status_code=400, detail="Kategori tidak cocok dengan jenis transaksi atau bukan milik user")
+
+    transaction = TrsTransaction(
+        owner_telegram_user_id=current_user.id,
+        wallet_id=wallet.id,
+        category_id=payload.category_id,
+        trx_date=payload.trx_date,
+        type=payload.type,
+        amount=payload.amount,
+        description=payload.description,
+    )
+    session.add(transaction)
+    await session.commit()
+    await session.refresh(transaction)
+    return FinanceTransactionResponse(
+        id=transaction.id,
+        type=transaction.type,
+        amount=transaction.amount,
+        wallet_id=transaction.wallet_id,
+        category_id=transaction.category_id,
+        description=transaction.description,
+        trx_date=transaction.trx_date,
+    )
+
+
+@router.post("/wallets", response_model=FinanceWalletResponse, status_code=201)
+async def create_finance_wallet(
+    payload: FinanceWalletCreateRequest,
+    current_user: SysTelegramUser = Depends(get_current_dashboard_user),
+    session: AsyncSession = Depends(get_db),
+):
+    if not payload.name:
+        raise HTTPException(status_code=422, detail="Nama wallet wajib diisi")
+
+    existing_stmt = select(MstWallet.id).where(
+        MstWallet.owner_telegram_user_id == current_user.id,
+        func.lower(MstWallet.name) == payload.name.lower(),
+    )
+    if (await session.execute(existing_stmt)).scalar_one_or_none() is not None:
+        raise HTTPException(status_code=409, detail="Nama wallet sudah digunakan")
+
+    wallet = MstWallet(
+        owner_telegram_user_id=current_user.id,
+        name=payload.name,
+        initial_balance=payload.initial_balance,
+    )
+    session.add(wallet)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail="Nama wallet sudah digunakan")
+    await session.refresh(wallet)
+    return FinanceWalletResponse(id=wallet.id, name=wallet.name, initial_balance=wallet.initial_balance)
+
+
+@router.post("/receipts/extract", response_model=ExtractReceiptResponse)
+async def extract_dashboard_receipt(
+    file: UploadFile = File(...),
+    current_user: SysTelegramUser = Depends(get_current_dashboard_user),
+    usecase: ProcessReceiptImage = Depends(get_process_receipt_usecase),
+):
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="File harus berupa gambar")
+    result = await usecase.extract_only(await file.read())
+    return ExtractReceiptResponse(
+        success=result.get("success", False),
+        data=result.get("data"),
+        error=result.get("error"),
+        context_applied=result.get("context_applied"),
+    )
 
 
 @router.post("/wallets/reconcile")

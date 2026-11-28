@@ -6,8 +6,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.infrastructure.db.models import (
-    MstCategory,
-    MstWallet,
     SubDetection,
     SubEmailAccount,
     SubPayment,
@@ -18,45 +16,6 @@ from app.infrastructure.db.models import (
 class SubscriptionRepo:
     def __init__(self, session: AsyncSession):
         self.session = session
-
-    async def list_form_options(self, user_id: int) -> tuple[list[MstWallet], list[MstCategory]]:
-        wallet_stmt = (
-            select(MstWallet)
-            .where(
-                MstWallet.owner_telegram_user_id == user_id,
-                MstWallet.is_active.is_(True),
-            )
-            .order_by(MstWallet.name)
-        )
-        category_stmt = (
-            select(MstCategory)
-            .where(
-                MstCategory.owner_telegram_user_id == user_id,
-                MstCategory.is_active.is_(True),
-                MstCategory.type == "expense",
-            )
-            .order_by(MstCategory.name)
-        )
-        wallets = list((await self.session.execute(wallet_stmt)).scalars().all())
-        categories = list((await self.session.execute(category_stmt)).scalars().all())
-        return wallets, categories
-
-    async def owns_active_wallet(self, user_id: int, wallet_id: int) -> bool:
-        stmt = select(MstWallet.id).where(
-            MstWallet.id == wallet_id,
-            MstWallet.owner_telegram_user_id == user_id,
-            MstWallet.is_active.is_(True),
-        )
-        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
-
-    async def owns_active_expense_category(self, user_id: int, category_id: int) -> bool:
-        stmt = select(MstCategory.id).where(
-            MstCategory.id == category_id,
-            MstCategory.owner_telegram_user_id == user_id,
-            MstCategory.is_active.is_(True),
-            MstCategory.type == "expense",
-        )
-        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
 
     async def count_connected_email_accounts(self, user_id: int) -> int:
         stmt = select(func.count(SubEmailAccount.id)).where(
