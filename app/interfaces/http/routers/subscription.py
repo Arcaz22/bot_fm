@@ -28,6 +28,8 @@ from app.presentation.schemas.subscription import (
     MarkPaidRequest,
     PaymentItem,
     SubscriptionCreateRequest,
+    SubscriptionFormOption,
+    SubscriptionFormOptionsResponse,
     SubscriptionDetailResponse,
     SubscriptionItem,
     SubscriptionListResponse,
@@ -291,6 +293,18 @@ async def get_subscription_summary(
     return _summary_response(active_subscriptions)
 
 
+@router.get("/form-options", response_model=SubscriptionFormOptionsResponse)
+async def get_subscription_form_options(
+    current_user: SysTelegramUser = Depends(get_current_dashboard_user),
+    session: AsyncSession = Depends(get_db),
+):
+    wallets, categories = await SubscriptionRepo(session).list_form_options(current_user.id)
+    return SubscriptionFormOptionsResponse(
+        wallets=[SubscriptionFormOption(id=item.id, name=item.name) for item in wallets],
+        categories=[SubscriptionFormOption(id=item.id, name=item.name) for item in categories],
+    )
+
+
 @router.get("", response_model=SubscriptionListResponse)
 async def list_subscriptions(
     status: Optional[SubscriptionStatus] = Query(default=None),
@@ -345,17 +359,20 @@ async def create_subscription(
     session: AsyncSession = Depends(get_db),
 ):
     service = _service(session)
-    subscription = await service.create_manual_subscription(
-        user_id=current_user.id,
-        merchant_name=payload.merchant_name,
-        plan_name=payload.plan_name,
-        amount=payload.amount,
-        currency=payload.currency,
-        billing_period=payload.billing_period,
-        next_billing_date=payload.next_billing_date,
-        wallet_id=payload.wallet_id,
-        category_id=payload.category_id,
-    )
+    try:
+        subscription = await service.create_manual_subscription(
+            user_id=current_user.id,
+            merchant_name=payload.merchant_name,
+            plan_name=payload.plan_name,
+            amount=payload.amount,
+            currency=payload.currency,
+            billing_period=payload.billing_period,
+            next_billing_date=payload.next_billing_date,
+            wallet_id=payload.wallet_id,
+            category_id=payload.category_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return _subscription_item(subscription)
 
 

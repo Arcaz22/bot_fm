@@ -194,9 +194,17 @@ class SubscriptionService:
         wallet_id: Optional[int] = None,
         category_id: Optional[int] = None,
     ) -> SubSubscription:
+        merchant_name = merchant_name.strip()
+        if not merchant_name:
+            raise ValueError("Nama layanan wajib diisi")
+        if wallet_id is not None and not await self.repo.owns_active_wallet(user_id, wallet_id):
+            raise ValueError("Wallet tidak ditemukan atau bukan milik user")
+        if category_id is not None and not await self.repo.owns_active_expense_category(user_id, category_id):
+            raise ValueError("Kategori pengeluaran tidak ditemukan atau bukan milik user")
+
         subscription = SubSubscription(
             owner_telegram_user_id=user_id,
-            merchant_name=merchant_name.strip(),
+            merchant_name=merchant_name,
             plan_name=plan_name.strip() if plan_name else None,
             amount=amount,
             currency=(currency or "IDR").upper(),
