@@ -1,10 +1,11 @@
-from datetime import date
+from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Depends, Query
 
 from app.core.di import get_membership_repo
 from app.core.settings import settings
 from app.domain.membership.rules import resolve_usage_period
+from app.application.services.demo_usage import DEMO_TRACKED_FEATURES
 from app.infrastructure.db.models import SysTelegramUser
 from app.infrastructure.db.repositories.membership import SqlMembershipRepo
 from app.interfaces.http.routers.dashboard import get_current_dashboard_user
@@ -27,6 +28,35 @@ async def get_membership_subscription(
     membership_repo: SqlMembershipRepo = Depends(get_membership_repo),
 ):
     """Plan aktif user + sisa kuota per fitur untuk periode berjalan."""
+    if settings.PUBLIC_DEMO_MODE:
+        period_start, period_end = resolve_usage_period("lifetime", date.today())
+        features = []
+        for feature_key in DEMO_TRACKED_FEATURES:
+            used = await membership_repo.get_usage(
+                current_user.id, feature_key, period_start, period_end
+            )
+            features.append(
+                FeatureUsage(
+                    feature_key=feature_key,
+                    is_enabled=True,
+                    limit_value=None,
+                    limit_period=None,
+                    used=used,
+                    remaining=None,
+                )
+            )
+        return ActiveSubscription(
+            plan_code="free",
+            plan_name="Demo Gratis",
+            price=None,
+            billing_period="free",
+            status="active",
+            started_at=datetime.now(timezone.utc),
+            expires_at=None,
+            is_lifetime=False,
+            features=features,
+        )
+
     subscription = await membership_repo.get_active_subscription(current_user.id)
     if not subscription:
         # Pengaman: harusnya tidak pernah kejadian karena /start bot sudah

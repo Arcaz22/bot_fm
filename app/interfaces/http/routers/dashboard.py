@@ -17,7 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.settings import settings
-from app.core.di import get_process_receipt_usecase, get_telegram_client
+from app.core.di import get_membership_repo, get_process_receipt_usecase, get_telegram_client
+from app.application.services.demo_usage import record_demo_usage
 from app.infrastructure.db.base import get_db
 from app.infrastructure.db.models import (
     MstCategory,
@@ -28,6 +29,7 @@ from app.infrastructure.db.models import (
     TrsTransaction,
 )
 from app.infrastructure.telegram.client import TelegramClient
+from app.infrastructure.db.repositories.membership import SqlMembershipRepo
 from app.application.usecases.receipt import ProcessReceiptImage
 from app.presentation.schemas.receipt import ExtractReceiptResponse
 from app.presentation.schemas.finance_input import (
@@ -433,10 +435,14 @@ async def extract_dashboard_receipt(
     file: UploadFile = File(...),
     current_user: SysTelegramUser = Depends(get_current_dashboard_user),
     usecase: ProcessReceiptImage = Depends(get_process_receipt_usecase),
+    membership_repo: SqlMembershipRepo = Depends(get_membership_repo),
 ):
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="File harus berupa gambar")
-    result = await usecase.extract_only(await file.read())
+    image_bytes = await file.read()
+    result = await usecase.extract_only(image_bytes)
+    if settings.PUBLIC_DEMO_MODE and 0 < len(image_bytes) <= 10 * 1024 * 1024:
+        await record_demo_usage(membership_repo, current_user.id, "receipt_scan")
     return ExtractReceiptResponse(
         success=result.get("success", False),
         data=result.get("data"),

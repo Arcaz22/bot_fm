@@ -9,6 +9,7 @@ from typing import Optional
 
 import httpx
 
+from app.application.services.demo_usage import record_demo_usage
 from app.core.settings import settings
 from app.domain.llm.ports import LLMPort
 from app.infrastructure.db.models import SubDetection, SubPayment, SubSubscription, TrsTransaction
@@ -157,6 +158,13 @@ class SubscriptionService:
         except Exception as exc:
             await self.repo.set_email_account_sync_state(account, "error", error_message=str(exc))
             raise
+
+        if settings.PUBLIC_DEMO_MODE:
+            await record_demo_usage(
+                self.membership_repo,
+                user_id,
+                "subscription_email_scan",
+            )
 
         return {
             "email_account": account,

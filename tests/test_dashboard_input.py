@@ -1,13 +1,17 @@
+from io import BytesIO
 from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from starlette.datastructures import Headers, UploadFile
 
+from app.core.settings import settings
 from app.interfaces.http.routers.dashboard import (
     create_finance_transaction,
     create_finance_wallet,
+    extract_dashboard_receipt,
 )
 from app.presentation.schemas.finance_input import (
     FinanceTransactionCreateRequest,
@@ -42,6 +46,20 @@ class FakeSession:
 
     async def refresh(self, instance):
         instance.id = 91
+
+
+class FakeReceiptUsecase:
+    async def extract_only(self, image_bytes):
+        assert image_bytes == b"receipt"
+        return {"success": True, "data": {"total": 12500}}
+
+
+class FakeUsageRepo:
+    def __init__(self):
+        self.incremented = []
+
+    async def increment_usage(self, user_id, feature_key, period_start, period_end):
+        self.incremented.append((user_id, feature_key, period_start, period_end))
 
 
 @pytest.mark.asyncio
@@ -117,3 +135,25 @@ async def test_create_wallet_sets_owner_and_initial_balance():
     assert wallet.owner_telegram_user_id == 123
     assert wallet.name == "Dompet Cash"
     assert wallet.initial_balance == Decimal("25000")
+
+
+@pytest.mark.asyncio
+async def test_demo_receipt_extraction_records_usage(monkeypatch):
+    monkeypatch.setattr(settings, "PUBLIC_DEMO_MODE", True)
+    upload = UploadFile(
+        filename="receipt.jpg",
+        file=BytesIO(b"receipt"),
+        headers=Headers({"content-type": "image/jpeg"}),
+    )
+    usage_repo = FakeUsageRepo()
+
+    result = await extract_dashboard_receipt(
+        upload,
+        SimpleNamespace(id=123),
+        FakeReceiptUsecase(),
+        usage_repo,
+    )
+
+    assert result.success is True
+    assert len(usage_repo.incremented) == 1
+    assert usage_repo.incremented[0][:2] == (123, "receipt_scan")

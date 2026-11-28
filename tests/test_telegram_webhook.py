@@ -22,6 +22,7 @@ import pytest
 from app.application.services.transaction_service import TransactionService
 from app.application.usecases.telegram import HandleTelegramUpdate, _detect_intent
 from app.domain.telegram.entities import TelegramUser
+from app.core.settings import settings
 from app.infrastructure.llm.mock_client import MockLLM
 from app.infrastructure.llm.ollama_client import OllamaLLM
 from app.presentation.schemas.telegram import (
@@ -564,7 +565,8 @@ class TestContactHandling:
 # ---------------------------------------------------------------------------
 
 class TestAIQuota:
-    async def _run_with_quota(self, used: int, quota: int):
+    async def _run_with_quota(self, used: int, quota: int, monkeypatch):
+        monkeypatch.setattr(settings, "PUBLIC_DEMO_MODE", False)
         user = _make_user()
         membership_repo = FakeMembershipRepo(used=used, limit_value=quota)
         usecase, notif, _ = _make_usecase(
@@ -576,13 +578,13 @@ class TestAIQuota:
 
         return notif.sent
 
-    async def test_quota_exceeded_blocks_llm(self):
-        sent = await self._run_with_quota(used=5, quota=5)
+    async def test_quota_exceeded_blocks_llm(self, monkeypatch):
+        sent = await self._run_with_quota(used=5, quota=5, monkeypatch=monkeypatch)
 
         assert any("Jatah" in message for _, message in sent)
 
-    async def test_quota_not_exceeded_allows_llm(self):
-        sent = await self._run_with_quota(used=0, quota=5)
+    async def test_quota_not_exceeded_allows_llm(self, monkeypatch):
+        sent = await self._run_with_quota(used=0, quota=5, monkeypatch=monkeypatch)
 
         assert not any("Jatah" in message for _, message in sent)
 
@@ -596,6 +598,19 @@ class TestAIQuota:
 
         await usecase.execute(_make_update(text="makan 20rb"))
 
+        assert not any("Jatah" in message for _, message in notif.sent)
+
+    async def test_demo_mode_tracks_usage_without_enforcing_quota(self, monkeypatch):
+        monkeypatch.setattr(settings, "PUBLIC_DEMO_MODE", True)
+        membership_repo = FakeMembershipRepo(used=0, limit_value=0)
+        usecase, notif, _ = _make_usecase(
+            existing_user=_make_user(),
+            membership_repo=membership_repo,
+        )
+
+        await usecase.execute(_make_update(text="makan 20rb"))
+
+        assert membership_repo.used == 1
         assert not any("Jatah" in message for _, message in notif.sent)
 
 

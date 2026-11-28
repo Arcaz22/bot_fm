@@ -2,6 +2,7 @@ import logging
 import difflib
 import re
 from app.domain.membership.rules import resolve_usage_period
+from app.application.services.demo_usage import record_demo_usage
 from typing import Set
 
 from app.application.services.transaction_service import TransactionService
@@ -247,6 +248,7 @@ class HandleTelegramUpdate:
         berdasarkan plan aktif user di membership. True kalau boleh lanjut,
         dan otomatis increment usage-nya."""
         if settings.PUBLIC_DEMO_MODE:
+            await record_demo_usage(self.membership_repo, user.id, feature_key)
             return True
 
         subscription = await self.membership_repo.get_active_subscription(user.id)
